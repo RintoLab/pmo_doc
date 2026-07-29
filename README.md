@@ -37,11 +37,12 @@
 | [design/09-architecture.md](design/09-architecture.md) | 部署拓扑、目录结构、规模化路线、知识库预留 |
 | [design/decisions.md](design/decisions.md) | 决策记录：决策 / 备选 / 理由 / 放弃了什么 |
 | [design/10-open-questions.md](design/10-open-questions.md) | 待定问题（仍开放 4 条 + 已关闭 15 条连同理由） |
+| [tasks/00-mvp-任务清单.md](tasks/00-mvp-任务清单.md) | **MVP 任务清单**：分阶段任务、依赖、完成判据、防蔓延清单 |
 
 ## 阅读顺序
 
 - **想快速了解这是什么**：00 → 01 → decisions
-- **要动手实现**：00 → 02 → 03 → 04 → 05 → 06 → 07 → 08 → 09
+- **要动手实现**：00 → 02 → 03 → 04 → 05 → 06 → 07 → 08 → 09 →（然后照 [tasks/00-mvp-任务清单.md](tasks/00-mvp-任务清单.md) 逐条推进）
 - **要挑战设计**：decisions → 10-open-questions
 
 `02` 和 `03` 是地基，其余文档都建立在它们之上；`03` 的 block ops 与乐观锁协议是全系统唯一的文档写入面，读其他文档前务必先读它。
