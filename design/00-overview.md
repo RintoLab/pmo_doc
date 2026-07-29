@@ -36,7 +36,7 @@ AI 在其中不是辅助功能，而是**唯一的文档写入者**。人的角�
 
 | | 协作方（讨论与决策） | 开发者（执行） |
 |---|---|---|
-| 入口 | Web 页面 | skill / MCP / CLI |
+| 入口 | Web 页面 | skill + CLI（MCP 可选） |
 | 主要动作 | 和 AI 聊、看 diff、提批注、发起与签收定稿、看进度 | 查任务、领任务、更新状态、提交产出 |
 | 关心的对象 | 文档、批注、评审轮次 | 任务卡片、依赖、迭代 |
 
@@ -50,10 +50,11 @@ AI 在其中不是辅助功能，而是**唯一的文档写入者**。人的角�
 flowchart TD
     A[人与 AI 聊天] --> B[AI 调 block ops 生成文档]
     B --> C{人评审}
-    C -->|提独立批注| D[AI 逐条处理批注]
+    C -->|提批注| D[AI 逐条处理批注]
     D --> C
     C -->|changes_requested| B
-    C -->|approved| E[文档定稿 baselined]
+    C -->|approved| P[纯净化：批注逐条清算]
+    P --> E[文档定稿 baselined]
     C -->|dismissed| X[本轮关闭]
     E --> F[AI 从文档分解任务]
     F --> G[任务进入看板]
@@ -71,11 +72,11 @@ flowchart TD
 
 1. **聊天**：在文档的默认会话里和 AI 讨论。上下文由服务端预注入（当前文档全部 block + 未解决批注 + 代码仓库路径），不依赖 AI 自己探索
 2. **生成/修改文档**：AI 调 `pmo_apply_block_ops` 提交一批 block 操作 + `base_version`，原子生成一个新版本。**AI 不碰任何文件**
-3. **批注迭代**：人在 block 上提独立批注 → AI 逐条改对应 block 并声明已处理 → 人确认或驳回。可针对单条批注单开 AI 会话深入讨论
-4. **定稿审批**：发起评审轮次针对具体版本号；决策三态 `approved` / `changes_requested` / `dismissed`。任何人点通过即定稿
-5. **分解任务**：AI 基于定稿文档产出任务树（含层级、依赖、估时），每个任务记录来源 block
-6. **领取执行**：任务进入迭代看板，开发者通过 CLI/MCP 或 Web 自领，拖拽改状态
-7. **进度汇总**：按估时加权，沿任务树上卷到迭代与项目
+3. **批注迭代**：人提批注（可锚 0 到 N 个 block）→ AI 逐条改对应 block 并声明已处理 → 人确认或驳回。可针对单条批注单开 AI 会话深入讨论
+4. **定稿审批**：发起评审轮次针对具体版本号；决策三态 `approved` / `changes_requested` / `dismissed`。通过时**纯净化**——把文档上的批注逐条清算，默认清除，值得留的显式保留。任何人点通过即定稿
+5. **分解任务**：AI 基于定稿文档产出任务树（含层级、依赖、**三点估时** O/M/P），每个任务记录来源 block。任务粒度不对时可就地**裂解**
+6. **领取执行**：任务进入迭代看板（**每个任务一张独立卡片，不分层级**），开发者通过 CLI 或 Web 自领，拖拽改状态
+7. **进度汇总**：按估时加权（进行中的按实际耗时推进），只算叶子，沿任务树上卷到迭代与项目
 
 **异步是常态**：AI 可以在后台持续产出，人不必守着页面。每个关键节点都会触发 Webhook 外推（见 [07](07-notifications.md)），人被通知后再回来评审。
 
@@ -85,7 +86,7 @@ flowchart TD
 flowchart LR
     subgraph 客户端
         WEB[React 页面<br/>Vite + phoenix.js]
-        CLI[Rust CLI pmo<br/>人用子命令 + pmo mcp]
+        CLI[Rust CLI pmo<br/>人用子命令 + skill；pmo mcp 可选]
     end
 
     subgraph 服务端
@@ -118,7 +119,7 @@ flowchart LR
 
 关键连线的含义：
 
-- **POOL ↔ PI**：`pi --mode rpc` 的 stdio JSONL 协议。Port 由 MuonTrap 包裹，保证 BEAM 进程死时 OS 进程一定跟着死
+- **POOL ↔ PI**：`pi --mode rpc` 的 stdio JSONL 协议。Port 外面包一层 MuonTrap，用来回收 pi 及其 `bash` 子进程构成的**整棵进程树**（cgroup 只做分组，不设资源限额，见 [D12](decisions.md)）
 - **EXT → API**：AI 的所有写入都从这条线走。extension 里的自定义工具本质是 block ops API 的封装
 - **PI → REPO**：只读。AI 读真实代码来提升计划质量与估时准确度，这是保留 coding agent 属性的唯一用途
 - **OBAN → OUT**：通知异步投递，指数退避重试
@@ -129,7 +130,7 @@ flowchart LR
 |---|---|
 | 服务端 | Elixir + Phoenix（仅 API）+ Ecto + Postgres + Oban |
 | 前端 | Vite + React + TypeScript + phoenix.js |
-| CLI | Rust（REST 客户端，双模式：人用子命令 + stdio MCP server） |
+| CLI | Rust（REST 客户端；人用子命令 + `--json`，配一份 skill 交给开发者的 agent。stdio MCP server 是可选的第二种封装） |
 | AI | Pi coding agent，RPC 模式 |
 | 进程管理 | MuonTrap + `Port.open/2` |
 
@@ -145,10 +146,10 @@ flowchart LR
 | 多租户 SaaS | 单组织内部部署，无租户隔离负担 |
 | 人工编辑文档 | 见 [decisions](decisions.md)。换来极小的写入冲突面与纯粹的评审流程 |
 | 文档分支与合并 | 单向演化假设：不允许冲突，版本线性递增 |
-| 用户 / 角色 / 权限体系 | **MVP 不实现**（单人使用，"人"这个维度不存在），非永久排除。团队化时按 [09 §5](09-architecture.md) 补 |
-| token 成本计量 | 多模型可配置，但不记录用量 |
+| 认证 / 角色 / 权限体系 | **MVP 不实现**（单人使用），非永久排除。团队化时按 [09 §5](09-architecture.md) 补。注意**参与者概念是有的**——`actors` 表里人和 AI 同列，但不含任何认证字段（见 [D18](decisions.md)） |
+| token 成本**管控** | 用量**记录**是做的（[D20](decisions.md)），但不做预算上限、超额拦截、配额。记录 ≠ 管控 |
 | 站内通知收件箱、邮件 | 不分人 → 个人收件箱无意义。通知只做 Webhook 外推 |
-| 任务列表 / 树视图 | 任务只做看板 |
+| 任务的第二个**操作**入口 | 改任务只能在看板上（扁平的叶子任务卡片）。另有 **WBS 树视图**看结构、**甘特图**看排期，两者**只读**（见 [05 §8/§9](05-task-management.md)、[D9](decisions.md)） |
 
 ## 8. 降级后置
 
@@ -156,9 +157,8 @@ flowchart LR
 
 | 能力 | MVP 里有什么 | 后置的是什么 |
 |---|---|---|
-| 项目知识库 | `document_links` 表（引用关系）、`knowledge_notes` 表（评审沉淀的经验条目，可存可列） | 全文检索引擎、引用关系图谱、中文分词方案 |
-| block ops 走 Channel | HTTP 内部 API | 需要服务端主动向 agent 推事件时才升级 |
-| PMO 内完成 device OAuth | API key 配置 + OAuth 登录状态探测与引导 | 直接在 PMO 内跑 device flow 并写 `auth.json` |
+| 项目知识库 | `document_links` 表（引用关系）、`knowledge_notes` 表（评审沉淀的经验条目，可存可列） | 检索能力整体后置，且**方向已从全文检索改为向量化或 AI 驱动查找**（见 [Q6](10-open-questions.md)）；引用关系图谱 |
+| pi 凭据的任何页面配置 | **什么都没有**——凭据完全由目标机器上的 pi 自管（[D16](decisions.md)）。好处是 MVP 完全不碰 `auth.json` 私有格式 | API key 配置界面、登录状态探测、`auth.json` 导入入口、PMO 内跑 device flow |
 
 ## 9. MVP 范围
 
@@ -166,7 +166,7 @@ flowchart LR
 
 1. **项目 + 文档树 + 版本**：block 存储、版本链、乐观锁、block 级 diff
 2. **AI 会话 + block ops**：pi RPC 集成、常驻 + 溢出进程管理、extension 工具集、流式输出到 Web
-3. **批注迭代 + 定稿审批**：两类讨论、批注状态机、评审轮次三态决策
-4. **任务拆分 + 领取 + CLI/MCP**：任务树与依赖、迭代看板、加权进度、Rust CLI 与 MCP server
+3. **批注迭代 + 定稿审批**：批注状态机、评审轮次三态决策、定稿纯净化
+4. **任务拆分 + 领取 + CLI**：任务树与依赖、三点估时、任务裂解、迭代看板（扁平卡片）、**只读 WBS 树 + 只读甘特图**（计划 vs 实际）、加权进度、Rust CLI 与配套 skill（`pmo mcp` 不在 MVP 必做项内，见 [08](08-api-and-clients.md)）
 
 加上贯穿性的 **Webhook 通知**，因为异步产出是这个系统的基本工作方式，缺了它闭环是断的。

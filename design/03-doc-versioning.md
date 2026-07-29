@@ -22,14 +22,57 @@ block 是 Markdown 的块级单元。切分粒度：
 | `:code` | 围栏代码块 | 含语言标记 |
 | `:table` | 表格 | 整张表一个 block |
 | `:quote` | 引用块 | 整块引用一个 block |
+| `:image` | 图片 | `content` 存 `{attachment_id, alt}`，图片本体在对象存储（见 [02](02-domain-model.md)） |
 
 **为什么列表和表格整体成块**：一个列表内部的项经常整批重写，拆成多个 block 会让 diff 噪音变大、批注锚点变碎。整体成块的代价是"改一项要重写整块"，但因为写入方是 AI，重写整块的成本它承担得起。
+
+### 段落级切分会不会太细：**存储粒度与锚点粒度是两回事**
+
+会有这个疑问是自然的——"这三段整体逻辑不通"是很常见的意见，而每段各是一个 block，听起来只能挑一段来提。
+
+**解法不是把 block 切粗，而是让锚点可以覆盖多个 block。** 这两个粒度必须分开看：
+
+| | 应该多细 | 为什么 |
+|---|---|---|
+| **存储切分粒度** | **细**（段落级） | diff 精度的唯一来源。切粗了，改一句话整节都算 `modified`，[§5 的 diff](#5-git-语义如何自建) 就失去意义 |
+| **批注锚点粒度** | **可变**（1 到 N 个 block） | 表达力的来源。意见针对的是"一段"还是"这几段"，由提意见的人决定 |
+
+把两者绑死是原设计的疏漏。放粗切分会直接损害这份文档的核心价值（确定性的 block 级 diff），而放开锚点不影响存储模型分毫——**批注是挂在 block 上的引用，不是 block 的一部分**。
+
+所以：`annotations` 支持**多 block 锚点**（见 [02](02-domain-model.md) §5 的 `annotation_anchors`），UI 上允许跨段落选中。切分粒度维持段落级不变。
+
+**注意这只是"人提意见"这一侧的问题。** AI 那侧本来就没有这个限制——一批 ops 可以包含任意多个 `update`，"统一修改多个段落"一直是支持的。不要因为这条反馈去改 block ops。
 
 ### block id
 
 - **ULID**，创建时生成，**一经创建永不变更**
 - 这是批注锚点（[04](04-review-flow.md)）与任务溯源（[05](05-task-management.md)）的基础。整个系统的可追溯性都挂在这个不变性上
 - block 被删除时，id 不回收、不复用。`blocks.deleted_in_version_id` 记录它在哪个版本消失
+
+### ULID 是什么，和 UUID 什么关系
+
+**ULID = Universally Unique Lexicographically Sortable Identifier。** 它和 UUID 一样是 128 位，可以互相转换，区别在编码与内部结构：
+
+| | UUIDv4 | ULID |
+|---|---|---|
+| 位数 | 128 | 128（**一样**） |
+| 文本形式 | 36 字符 hex + 连字符<br/>`f47ac10b-58cc-4372-a567-0e02b2c3d479` | 26 字符 Crockford Base32<br/>`01ARZ3NDEKTSV4RRFFQ69G5FAV` |
+| 内部结构 | 122 位随机 | **48 位毫秒时间戳 + 80 位随机** |
+| 排序 | 完全随机 | **字典序 = 时间序** |
+
+**这个项目全表都用 ULID，理由是有序性**：
+
+1. **索引友好**。UUIDv4 完全随机，主键索引的 B-tree 页面被随机撑开、频繁分裂，写放大明显；ULID 单调递增，插入接近追加，索引局部性好得多
+2. **自带创建时间**。从 id 就能读出大致创建时刻，排查问题时不必回表看 `inserted_at`
+3. **文本更短更干净**。26 字符、无连字符，放进 URL 和日志里都舒服，双击可全选
+
+**三个要注意的点**：
+
+- **同一毫秒内产生的多个 ULID，相对顺序不保证**（除非用单调递增模式）。所以**绝不能拿 ULID 当排序依据**——本设计里 block 的顺序用 fractional index 单独表达（见下），正是回避了这个坑。实现时不要"顺手"改成按 id 排序
+- **ULID 会泄露创建时间**。对内部部署的系统无所谓，但别把它用在需要不可预测性的地方（比如分享链接的 token）
+- **存储形式**：128 位可以直接存进 Postgres 原生的 `uuid` 类型（省空间、索引快），也可以存 `char(26)`（可读）。这是实现选择，两种都行
+
+**和 UUIDv7 的关系**：UUIDv7 是标准化的时间有序 UUID，解决的是**同一个问题**，且能直接用 Postgres 原生 `uuid` 类型与生态工具。ULID 与 UUIDv7 在这个项目里是可以互换的选择，本文写 ULID 但没有论证过为什么不是 UUIDv7——列入 [Q17](10-open-questions.md)。
 
 ### 排序
 
@@ -74,7 +117,7 @@ v1 ← v2 ← v3 ← v4 ← v5(current)
 3. 为每个 op 写一条 `block_revisions`；`:insert` 同时创建 `blocks` 记录，`:delete` 同时填 `blocks.deleted_in_version_id`
 4. 同步更新 `current_blocks` 快照
 5. 更新 `documents.current_version_id`；若文档原本是 `:baselined`，改回 `:draft`
-6. 检查受影响的批注（锚点 block 被删 → `:obsolete`）与任务（来源 block 被改 → 打 `source_changed_at`）
+6. 检查受影响的批注（**全部**锚点 block 被删 → `:obsolete`）与任务（来源 block 被改 → 打 `source_changed_at`）
 7. 落一条 `notification_events`（`document.version_created`）
 
 **不变量**：`current_blocks` 与 `current_version_id` 必须在同一事务内保持一致，任何时刻不允许二者错位。
@@ -258,7 +301,8 @@ sequenceDiagram
 
 | 情况 | 处理 |
 |---|---|
-| 批注锚点的 block 被 `delete` | 批注状态 → `:obsolete`（保留 `anchor_quote` 以便展示上下文） |
+| 批注**全部**锚点 block 被 `delete` | 批注状态 → `:obsolete`（保留 `anchor_quote` 以便展示上下文） |
+| 批注**部分**锚点 block 被 `delete` | 批注仍然有效，标记"部分锚点已失效"（见 [04](04-review-flow.md)） |
 | 批注锚点的 block 被 `update` | 批注保持原状态。**不自动失效**——block id 没变，批注仍然有效 |
 | 任务来源的 block 被 `update` 或 `delete` | 任务打 `source_changed_at` 标记，看板卡片上显示"来源已变更"。**不自动修改任务** |
 | 文档原本是 `:baselined` | 改回 `:draft`，`baseline_version_id` 保持不动 |

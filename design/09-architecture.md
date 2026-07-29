@@ -47,7 +47,7 @@ React SPA 构建产物是静态文件，由反向代理直接服务。Phoenix �
 
 ### Agent 容器
 
-pi Runner 跑在容器内（见 [06](06-agent-integration.md) 的安全章节）。Phoenix 通过 MuonTrap 包裹的 Port 管理它们的生命周期。
+pi Runner 与 Phoenix 跑在同一个容器里——**容器是部署单元，不是 agent 的隔离边界**。Phoenix 通过 MuonTrap 包裹的 Port 管理它们的生命周期，靠 cgroup 分组把 pi 及其子进程整棵树一起回收（见 [D12](decisions.md)）。**不设单 agent 的 CPU / 内存限额**，所以一个跑飞的 agent 会与 Phoenix 抢资源——这是明确接受的取舍。
 
 三个持久卷：
 
@@ -55,7 +55,7 @@ pi Runner 跑在容器内（见 [06](06-agent-integration.md) 的安全章节）
 |---|---|---|
 | `/var/pmo/sessions/<project_id>/` | pi 会话 JSONL，按项目隔离 | agent 可写 |
 | `/var/pmo/repos/` | bare 仓库 + checkout 出的 worktree | agent **只读** |
-| `~/.pi/agent/auth.json` | pi 凭据（`:external` 模式下由运维维护） | agent 可读写（pi 自带文件锁） |
+| `~/.pi/agent/auth.json` | pi 凭据，**完全由运维维护，PMO 不读不写不探测**（见 [D16](decisions.md)） | agent 可读写（pi 自带文件锁） |
 
 ---
 
@@ -78,16 +78,18 @@ lib/
       block_revision.ex
       block_ops.ex       # 唯一写入面的实现，事务与副作用都在这
       differ.ex          # block 级 diff
-    reviews/             # 两类讨论、评审轮次、定稿
-      annotation.ex
+    reviews/             # 批注、评审轮次、定稿与纯净化
+      annotation.ex      # 唯一的讨论载体（含锚点、纯净化）
       review_round.ex
-      review_comment.ex
       knowledge_note.ex
     tasks/               # 任务、依赖、迭代、进度
       task.ex
       task_dependency.ex
       iteration.ex
-      board.ex           # 看板数据组装 + 阻塞推导
+      board.ex           # 看板数据组装 + 阻塞推导（扁平，只含叶子）
+      wbs.ex             # WBS 树组装（全部任务含未排期，只读）
+      schedule.ex        # CPM 排程推导 + 计划/实际对照（甘特图数据，只读）
+      estimate.ex        # 三点估算：PERT 期望值与 σ
       progress.ex        # 加权进度计算
     agent/               # pi 集成
       supervisor.ex
@@ -96,7 +98,6 @@ lib/
       pool_manager.ex    # 常驻 + 溢出调度
       jsonl.ex           # 严格按 \n 切分
       context_builder.ex # 上下文预注入组装
-      credentials.ex
     notifications/       # 事件与 Webhook
       event.ex
       webhook_endpoint.ex
@@ -118,7 +119,9 @@ web/                 # Vite + React + TS
     features/
       documents/     # 文档视图、diff 视图、批注侧栏
       reviews/       # 评审面板
-      board/         # 看板
+      board/         # 看板（唯一操作视图，扁平卡片）
+      wbs/           # WBS 树视图（只读，看结构）
+      schedule/      # 甘特图（只读，计划 vs 实际）
       conversations/ # AI 聊天与流式输出
       settings/      # Webhook、凭据、模型配置
 
@@ -126,7 +129,7 @@ cli/                 # Rust
   src/
     api/             # REST 客户端
     commands/        # 人用子命令
-    mcp/             # stdio MCP server
+    mcp/             # stdio MCP server（可选封装，非 MVP 必做）
 ```
 
 ---
@@ -139,7 +142,6 @@ cli/                 # Rust
 | `agents` | 溢出 Runner 空闲回收扫描；孤儿会话清理 | 定时（分钟级） |
 | `documents` | 批注失效扫描（兜底检查 `:obsolete` 状态是否与 block 删除一致） | 定时（低频） |
 | `webhooks` | 事件投递 + 指数退避重试 | 事件驱动 |
-| `credentials` | 探测 `auth.json` 的过期时间，临期触发告警事件 | 定时（小时级） |
 
 `documents` 队列的批注失效扫描是兜底——正常情况下 block ops 事务内就会处理，定时扫描只是防止历史数据不一致。
 
@@ -157,13 +159,16 @@ MVP 只有**单一部署级共享 Token**（见 [08](08-api-and-clients.md)）�
 
 这些字段**在 MVP 里是有意缺失的**——实现时不要因为"常规系统都有"就顺手加上，那会变成一堆永远存 nil 的死字段。但它们也**不是被永久排除**，团队化时按下一节的路线补（见 [decisions D6](decisions.md) 的"MVP 不实现 vs 设计不允许"两分法）。
 
+**注意（2026-07-29 更新）**：署名这一项**已经有了**——`actors` 表（[02](02-domain-model.md) §2）让人和 AI 共用一个参与者概念，`actor_id` 已经铺在版本、批注、评审、会话上。它是为了给多个 AI persona 挂配置而引入的（见 [D18](decisions.md)），署名是顺带的收益。所以下表里"谁写的"那几行已经不缺了，剩下的仍然缺。
+
 | 表 | MVP 缺失的字段 | 团队化时补成 |
 |---|---|---|
-| `document_versions` | 无 `author_id`，只有 `actor_kind` | 加 `actor_label` → `user_id`，`actor_kind` 保留 |
-| `annotations` / `annotation_replies` | 无 `author_id` | 同上 |
-| `review_rounds` | 无 `initiator_id`、无 `approver_id` | 加发起人与签收人（多人签收时是一张关联表） |
-| `review_comments` | 无 `author_id` | 加 `actor_label` → `user_id` |
-| `tasks` | 无 `assignee_id`、无 `claimed_by` | 加 `assignee_id`，支持指派与自领并存 |
+| `document_versions` | ~~无 `author_id`~~ **已有 `actor_id`** | 无需补。加登录后 `actors` 里多几行 `:human` 即可 |
+| `annotations` / `annotation_replies` | ~~无 `author_id`~~ **已有 `actor_id`** | 同上 |
+| `review_rounds` | 有 `decided_by_actor_id`，**无 `initiator_id`** | 加发起人；多人签收时签收人变成一张关联表 |
+| ~~`review_comments`~~ | 表已删除，并入 `annotations`（[D8](decisions.md)） | —— |
+| `tasks` | 无 `assignee_id`、无 `claimed_by` | 加 `assignee_id` 指向 `actors`，支持指派与自领并存 |
+| `actors` | **无任何认证字段**（密码、token、角色） | 新建 `credentials` / `sessions` 关联过来，**不改 `actors`** |
 | 全部表 | 无 `created_by` / `updated_by` | 按需加，不必全表铺开 |
 
 ---
@@ -179,13 +184,13 @@ MVP 只有**单一部署级共享 Token**（见 [08](08-api-and-clients.md)）�
 
 | 维度 | 单人（MVP） | 小团队 | 大团队 |
 |---|---|---|---|
-| **身份** | 无。共享 Token | 加 `actor_label` 自由文本署名（客户端配显示名）→ 建 `users` + 个人 Token，Web 加登录 | 接 SSO / OIDC |
+| **身份** | 有 `actors`（署名与 AI 配置），**无认证** | 给 `actors` 补认证：新建 `credentials` / `sessions` 表 + 个人 Token，Web 加登录 | 接 SSO / OIDC |
 | **权限** | 全平 | 仍全平，靠信任 | `project_members` + role，给定稿签收/发起评审/改配置加校验 |
 | **通知** | 只有 Webhook 推群 | 加带 `user_id` 的站内通知表 + 未读状态，与 Webhook 并存 | 加订阅偏好（我只关心哪些事件） |
 | **文档并发** | 乐观锁在**文档级**，冲突即拒绝 | **下放到 block 级**：改动 block 集合无交集则自动 rebase（见 [decisions D4](decisions.md)） | 同左 + 可能需要"谁正在改这篇"的软提示 |
 | **任务分派** | 只有 claim（状态转移） | claim 带署名 → 加 `assignee_id`，支持指派 | 加负载视图、按人的进度维度 |
 | **审批** | 点通过即定稿 | 加"需要 N 人签收"的策略配置 | 按文档类型/重要程度配置审批策略 |
-| **任务视图** | 只有看板 | 看板 + 按人筛选 | 可能需要列表/树视图补足深层层级（见 [10](10-open-questions.md) Q3） |
+| **任务视图** | 看板（扁平，唯一操作视图）+ 只读 WBS 树 + 只读甘特图。排程并行度是**一个全局参数**（单人多 agent 下容量本就是全局的） | 看板 + 按人筛选；容量按人分布，全局参数开始失真，需要 `assignee_id` 做资源约束排程 | 可能需要更多聚合视图 |
 | **AI 会话** | 一篇文档一个默认会话 | 同左，但会话消息带署名（**共享会话是特性不是缺陷**——讨论过程对团队透明） | 可能需要私有会话（先自己和 AI 捋清楚再拿出来讨论） |
 | **知识库** | 不做检索 | 项目内全文检索 + 引用图谱 | 跨项目检索、组织级知识沉淀 |
 
@@ -204,7 +209,8 @@ MVP 只有**单一部署级共享 Token**（见 [08](08-api-and-clients.md)）�
 | 已就绪 | 说明 |
 |---|---|
 | 事件模型 | 事件无条件落 `notification_events`，与有没有订阅无关。加个人通知只需补投递侧 |
-| `actor_kind`（`:ai` / `:human`） | 这个维度在有身份之后**仍然有用**，不会被 `user_id` 替代——"这是 AI 改的还是人改的"始终是有意义的区分 |
+| `actor_kind`（`:ai` / `:human`） | 这个维度在有身份之后**仍然有用**，不会被 `actor_id` 替代——"这是 AI 改的还是人改的"始终是有意义的区分，且流程规则依赖的是类别而非个体 |
+| `actors` 表 | 已经是团队形态。加第二个人就是插一行 `:human`，署名链路全通 |
 | block 级操作粒度 | 是文档并发放开的基础 |
 | 评审轮次的三态决策 | 加多人签收只是加策略，轮次模型本身不变 |
 | 项目 / 文档树两层结构 | 本来就是为"多项目多文档整合在一处"设计的，与人数无关 |
@@ -227,21 +233,15 @@ MVP 只有**单一部署级共享 Token**（见 [08](08-api-and-clients.md)）�
 
 | 后置能力 | 需要什么 |
 |---|---|
-| 全文检索 | Postgres 全文检索索引，可检索对象为 `documents` / `current_blocks` / `knowledge_notes` 三类 |
+| 检索 | **方向已改**：不走 Postgres 全文检索与中文分词，改为向量化或"文档摘要 + skill 让 AI 查找"（见 [Q6](10-open-questions.md)） |
 | 引用关系图谱 | 基于 `document_links` 的图可视化、反向链接导航 |
 | 跨项目检索与组织级知识沉淀 | 更远，MVP 甚至不考虑 |
 
-### 中文分词方案待定
+### 原来的中文分词选型已作废
 
-Postgres 默认的分词器对中文无效。候选：
+早前这里列过 `zhparser` / `pg_bigm` / `pg_trgm` 三选一，核心矛盾是中文分词效果与部署环境能否装扩展。**2026-07-29 整条路放下了**——不再是"等知识库启动时在这三个里选"。
 
-| 方案 | 特点 |
-|---|---|
-| `zhparser` | 基于 SCWS 的中文分词扩展，效果好，需编译安装 |
-| `pg_bigm` | 二元组索引，不需要词典，对中文可用，索引较大 |
-| `pg_trgm` | 三元组，通用兜底，中文效果一般但零门槛 |
-
-列入[待定问题](10-open-questions.md)。选型要考虑部署环境能否装扩展——如果是受限的托管 Postgres，可能只有 `pg_trgm` 可用。
+新方向有两个，都不走分词：向量化检索，或者**给 AI 摘要 + skill 让它自己去找**。后者和这个系统的整体思路一致——不自己造检索引擎，而是给 AI 工具（就像开发者侧用 skill + CLI 而不是非要上 MCP）。
 
 ### 不要提前引用
 
@@ -262,12 +262,12 @@ Postgres 默认的分词器对中文无效。候选：
 | `PMO_DEPLOYMENT_TOKEN` | 部署级共享 Token |
 | `PMO_SECRET_KEY_BASE` | Phoenix |
 | `PMO_INTERNAL_API_URL` | 注入给 agent extension，让它回调 |
-| `PMO_ENCRYPTION_KEY` | 加密 `agent_credentials.api_key` 与 `webhook_endpoints.secret` |
+| `PMO_ENCRYPTION_KEY` | 加密 `repo_credentials.secret` 与 `webhook_endpoints.secret`（**不再有 LLM 凭据**，见 [D16](decisions.md)） |
 | `PI_BIN` | pi 可执行文件路径 |
 | `PI_SESSION_ROOT` | 会话根目录（`/var/pmo/sessions`） |
 | `PMO_REPO_ROOT` | 仓库根目录（`/var/pmo/repos`） |
-| `PMO_AGENT_OVERFLOW_LIMIT` | 每项目溢出 Runner 上限（待定） |
-| `PMO_AGENT_IDLE_TTL` | 溢出 Runner 空闲回收时间（待定） |
-| `PMO_AGENT_CGROUP_MEM` / `_CPU` | cgroup 资源上限（待定） |
-| `PMO_DEFAULT_PROVIDER` / `_MODEL` / `_THINKING_LEVEL` | 全局模型默认值 |
+| `PMO_AGENT_IDLE_TTL` | 溢出 Runner 空闲回收时间。给个宽松默认（如 30 分钟）即可。**MVP 不设数量上限**，见 [Q8](10-open-questions.md) |
+| `PMO_AGENT_CGROUP_PATH` | cgroup 路径前缀，**只用于分组回收，不设资源限额**（见 [D12](decisions.md)） |
+| `PMO_DEFAULT_PROVIDER` / `_MODEL` / `_THINKING_LEVEL` | 全局兜底值。**不是推荐值**——模型选择由 actor 配置决定（见 [D18](decisions.md)、[Q5](10-open-questions.md)） |
+| `PMO_ATTACHMENT_STORAGE` | 附件存储后端（本地卷 / S3 兼容），见 [Q12](10-open-questions.md) |
 | `PMO_PUBLIC_BASE_URL` | 生成 Webhook 载荷里的 `link` 深链 |
